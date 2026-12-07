@@ -1,29 +1,60 @@
 const remoteVideo = document.getElementById("remote");
 const shareButton = document.getElementById("share");
+const socket = new WebSocket(`ws://${location.host}`);
 
-const canShare = !!navigator.mediaDevices?.getDisplayMedia;
-const ROOM = "webrtc-test-sint";
-const HOST_ID = `${ROOM}-host`;
-const VIEWER_ID = `${ROOM}-viewer`;
+let pc;
+const pendingCandidates = [];
+const send = (message) => socket.send(JSON.stringify(message));
 
-const peer = new Peer(canShare ? HOST_ID : VIEWER_ID);
+function createPeer(stream) {
+	pc = new RTCPeerConnection();
 
-shareButton.hidden = !canShare;
-shareButton.disabled = true;
-peer.on("open", () => {
-	shareButton.disabled = false;
-});
+	if (stream) stream.getTracks().forEach((track) => pc.addTrack(track, stream));
 
-peer.on("call", (call) => {
-	call.answer();
-
-	call.on("stream", (stream) => {
-		remoteVideo.srcObject = stream;
+	pc.ontrack = (event) => {
+		remoteVideo.srcObject = event.streams[0];
 		remoteVideo.play().catch(() => {});
-	});
-});
+	};
 
-shareButton.onclick = async () => {
+	pc.onicecandidate = (event) => {
+		if (event.candidate)
+			send({ type: "candidate", candidate: event.candidate });
+	};
+}
+
+async function setRemote(description) {
+	await pc.setRemoteDescription(description);
+	while (pendingCandidates.length)
+		await pc.addIceCandidate(pendingCandidates.shift());
+}
+
+async function shareScreen() {
 	const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-	peer.call(VIEWER_ID, stream);
+	createPeer(stream);
+	await pc.setLocalDescription(await pc.createOffer());
+	send({ type: "offer", offer: pc.localDescription });
+}
+
+socket.onmessage = async (event) => {
+	const message = JSON.parse(event.data);
+
+	switch (message.type) {
+		case "offer":
+			createPeer();
+			await setRemote(message.offer);
+			await pc.setLocalDescription(await pc.createAnswer());
+			send({ type: "answer", answer: pc.localDescription });
+			break;
+
+		case "answer":
+			await setRemote(message.answer);
+			break;
+
+		case "candidate":
+			if (pc?.remoteDescription) await pc.addIceCandidate(message.candidate);
+			else pendingCandidates.push(message.candidate);
+			break;
+	}
 };
+
+shareButton.onclick = () => shareScreen();
